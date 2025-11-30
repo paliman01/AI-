@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 虛擬樂團 - 影像辨識演奏</title>
+    
+    <!-- 載入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- 載入 MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <!-- 載入 Tone.js (聲音引擎) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+
+    <style>
+        body {
+            font-family: 'Noto Sans TC', sans-serif;
+            background-color: #1a1a1a;
+            color: white;
+            overflow: hidden; /* 防止滾動 */
+            margin: 0;
+            padding: 0;
+        }
+
+        /* 專屬背景層：確保圖片永遠在最底下 */
+        #background-layer {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: -2;
+            
+            /* TODO: 若要使用您上傳的圖片：
+               1. 將您的圖片檔 (Gemini_Generated_Image_....jpg) 與此 HTML 檔放在同一資料夾
+               2. 將下方的 url(...) 內容改為圖片檔名，例如： url('my_background.jpg');
+            */
+            background-image: url('background.png');
+            
+            background-repeat: no-repeat;
+            background-position: center center;
+            background-size: cover;
+        }
+
+        /* 背景遮罩：讓背景變暗一點，以免干擾視覺 */
+        #bg-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            background: rgba(0, 0, 0, 0.3); 
+            pointer-events: none;
+            z-index: -1;
+        }
+
+        #canvas-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            z-index: 1;
+        }
+
+        canvas {
+            transform: scaleX(-1); /* 鏡像顯示，讓操作更直覺 */
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            background-color: transparent; /* 確保 Canvas 本身透明 */
+        }
+
+        /* 讓 UI 文字不要被鏡像 */
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* 讓點擊穿透到下方 */
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 20px;
+        }
+        .interactive-element {
+            pointer-events: auto;
+        }
+        .loader {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #3498db;
+            border-radius: 50%;
+            width: 30px;
+            height: 30px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        /* 開始按鈕遮罩 */
+        #start-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.6); 
+            backdrop-filter: blur(8px);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 50;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 隱藏的 Video 元素，用於攝取影像 -->
+    <video id="input-video" style="display: none;"></video>
+
+    <!-- 1. 背景圖片層 -->
+    <div id="background-layer"></div>
+
+    <!-- 2. 半透明遮罩層 -->
+    <div id="bg-overlay"></div>
+
+    <!-- 3. 主要內容層 -->
+    <div id="canvas-container">
+        <!-- Canvas 繪圖區 -->
+        <canvas id="output-canvas"></canvas>
+
+        <!-- UI 層 -->
+        <div id="ui-layer">
+            <div class="flex justify-between items-start interactive-element">
+                <div class="bg-gray-900 bg-opacity-80 p-4 rounded-xl backdrop-blur-md border border-gray-600 shadow-2xl max-w-xs">
+                    <h1 class="text-xl font-bold text-yellow-400 mb-2 flex items-center gap-2">
+                        <span>🎹</span> AI 虛擬樂團
+                    </h1>
+                    <div class="mb-2">
+                        <label class="block text-xs text-gray-300 mb-1 uppercase tracking-wider">選擇樂器</label>
+                        <select id="instrument-select" class="bg-gray-700 text-white text-sm rounded p-2 w-full border border-gray-500 focus:outline-none focus:border-yellow-400">
+                            <option value="0">1. 經典鋼琴 (Piano)</option>
+                            <option value="1">2. 電子合成器 (Synth)</option>
+                            <option value="2">3. 貝斯 (Bass)</option>
+                            <option value="3">4. 撥弦樂 (Pluck)</option>
+                            <option value="4">5. 鐵琴 (Metal)</option>
+                            <option value="5">6. 8-Bit 遊戲機 (Chiptune)</option>
+                            <option value="6">7. 夢幻氛圍 (Pad)</option>
+                            <option value="7">8. 電子管風琴 (Organ)</option>
+                            <option value="8">9. 康加鼓 (Membrane)</option>
+                            <option value="9">10. 外星科幻 (Sci-Fi)</option>
+                        </select>
+                    </div>
+                    <div class="text-xs text-gray-400 mt-3 space-y-1">
+                        <p class="flex items-center gap-1">📍 <span class="opacity-80">請確保手部在鏡頭內</span></p>
+                        <p class="flex items-center gap-1">👆 <span class="opacity-80">移動黃色光點進行演奏</span></p>
+                    </div>
+                    <div id="status-text" class="text-green-400 text-xs mt-3 font-bold border-t border-gray-700 pt-2">
+                        系統準備中...
+                    </div>
+                </div>
+            </div>
+            
+            <!-- 底部提示 -->
+            <div class="text-center text-gray-300 text-xs bg-black bg-opacity-60 p-2 rounded-full px-4 interactive-element self-center backdrop-blur-sm mb-4 border border-white/10">
+                 Powered by MediaPipe & Tone.js
+            </div>
+        </div>
+    </div>
+
+    <!-- 開始按鈕遮罩 -->
+    <div id="start-overlay">
+        <h1 class="text-5xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-yellow-400 to-yellow-200 mb-2 drop-shadow-sm" style="filter: drop-shadow(0 2px 4px rgba(0,0,0,0.5));">
+            AI 虛擬樂團
+        </h1>
+        <p class="text-gray-200 mb-10 text-lg text-center font-light tracking-wide">
+            在宏偉的音樂廳中，揮動指尖譜寫旋律<br>
+            <span class="text-sm opacity-80">(隱藏攝影機模式)</span>
+        </p>
+        
+        <button id="start-btn" class="group relative px-8 py-4 bg-yellow-500 hover:bg-yellow-400 text-black font-bold rounded-full text-xl transition-all duration-300 shadow-[0_0_20px_rgba(234,179,8,0.5)] hover:shadow-[0_0_30px_rgba(234,179,8,0.8)] hover:-translate-y-1 flex items-center gap-3">
+            <span class="relative z-10">開始演奏</span>
+            <span id="btn-loader" class="loader hidden relative z-10"></span>
+            <!-- 按鈕光暈效果 -->
+            <div class="absolute inset-0 rounded-full bg-white opacity-0 group-hover:opacity-20 transition-opacity duration-300"></div>
+        </button>
+        
+        <p class="mt-6 text-gray-400 text-sm opacity-70">需允許攝影機權限以進行手部偵測</p>
+    </div>
+
+<script>
+    /**
+     * 應用程式邏輯
+     * 1. 初始化 Tone.js 樂器
+     * 2. 初始化 MediaPipe Hands
+     * 3. 處理 Canvas 繪圖與碰撞偵測
+     */
+
+    const videoElement = document.getElementById('input-video');
+    const canvasElement = document.getElementById('output-canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const startBtn = document.getElementById('start-btn');
+    const startOverlay = document.getElementById('start-overlay');
+    const instrumentSelect = document.getElementById('instrument-select');
+    const statusText = document.getElementById('status-text');
+    const btnLoader = document.getElementById('btn-loader');
+
+    let isPlaying = false;
+    let audioContextStarted = false;
+    let camera = null;
+    let hands = null;
+
+    // --- 音樂引擎 (Tone.js) ---
+    
+    // 定義 10 種樂器設定
+    let currentSynth = null;
+    let currentInstrumentIndex = 0;
+
+    // 10 個音階 (C大調)
+    const notes = ["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5", "D5", "E5"];
+    
+    // 樂器工廠
+    const instrumentPresets = [
+        // 0. 經典鋼琴 (模擬)
+        () => new Tone.PolySynth(Tone.Synth, {
+            oscillator: { type: "triangle" },
+            envelope: { attack: 0.005, decay: 0.1, sustain: 0.3, release: 1 }
+        }).toDestination(),
+        
+        // 1. 電子合成器
+        () => new Tone.PolySynth(Tone.Synth, {
+            oscillator: { type: "sawtooth" },
+            envelope: { attack: 0.01, decay: 0.2, sustain: 0.5, release: 0.5 }
+        }).toDestination(),
+
+        // 2. 貝斯
+        () => new Tone.PolySynth(Tone.FMSynth, {
+            harmonicity: 1,
+            modulationIndex: 3.5,
+            envelope: { attack: 0.01, decay: 0.2, sustain: 0.1, release: 0.5 }
+        }).toDestination(),
+
+        // 3. 撥弦樂
+        () => new Tone.PolySynth(Tone.PluckSynth, {
+            attackNoise: 1, dampening: 4000, resonance: 0.9
+        }).toDestination(),
+
+        // 4. 鐵琴 (Metal)
+        () => new Tone.PolySynth(Tone.MetalSynth, {
+            frequency: 200, envelope: { attack: 0.001, decay: 0.4, release: 0.2 },
+            harmonicity: 5.1, modulationIndex: 32, resonance: 4000, octaves: 1.5
+        }).toDestination(),
+
+        // 5. 8-Bit
+        () => new Tone.PolySynth(Tone.Synth, {
+            oscillator: { type: "square" },
+            envelope: { attack: 0.01, decay: 0.1, sustain: 0.1, release: 0.1 }
+        }).toDestination(),
+
+        // 6. 夢幻氛圍
+        () => new Tone.PolySynth(Tone.AMSynth, {
+            harmonicity: 2.5, oscillator: { type: "fatsawtooth" },
+            envelope: { attack: 0.2, decay: 0.5, sustain: 0.8, release: 1.5 },
+            modulation: { type: "square" }
+        }).toDestination(),
+
+        // 7. 風琴
+        () => new Tone.PolySynth(Tone.Synth, {
+            oscillator: { type: "triangle" },
+            envelope: { attack: 0.1, decay: 0.0, sustain: 1.0, release: 0.5 }
+        }).toDestination(),
+
+        // 8. 康加鼓/打擊 (Membrane)
+        () => new Tone.PolySynth(Tone.MembraneSynth).toDestination(),
+
+        // 9. 外星科幻 (DuoSynth)
+        () => new Tone.PolySynth(Tone.DuoSynth, {
+            vibratoAmount: 0.5, vibratoRate: 5, harmonicity: 1.5
+        }).toDestination()
+    ];
+
+    // 初始化第一個樂器
+    function changeInstrument(index) {
+        if (currentSynth) {
+            currentSynth.dispose();
+        }
+        currentSynth = instrumentPresets[index]();
+        currentInstrumentIndex = index;
+    }
+
+    instrumentSelect.addEventListener('change', (e) => {
+        changeInstrument(parseInt(e.target.value));
+    });
+
+    // --- 視覺與互動邏輯 ---
+
+    // 按鍵設定
+    const keys = [];
+    const numKeys = 10;
+    const keyColors = [
+        "#FF595E", "#FF924C", "#FFCA3A", "#C5CA30", "#8AC926", 
+        "#36949D", "#1982C4", "#4267AC", "#6A4C93", "#B54B8D"
+    ];
+
+    // 狀態追蹤：防止手指停留在按鍵上時重複觸發
+    let keyActiveState = new Array(numKeys).fill(false);
+
+    // 當偵測到手指觸碰時觸發
+    function triggerKey(index) {
+        if (!audioContextStarted) return;
+        
+        // 視覺回饋
+        keys[index].active = true;
+        keys[index].scale = 1.1; // 放大效果
+
+        // 聲音回饋
+        // 部分樂器 (如打擊樂) 不需要長音，部分需要
+        if (currentInstrumentIndex === 8) { // Membrane
+             currentSynth.triggerAttackRelease(notes[index], "8n");
+        } else {
+             currentSynth.triggerAttackRelease(notes[index], "8n");
+        }
+    }
+
+    function releaseKey(index) {
+        keys[index].active = false;
+        keys[index].scale = 1.0;
+        // 如果是單音合成器，這裡可以呼叫 triggerRelease，但 PolySynth 用 triggerAttackRelease 比較簡單處理快速觸碰
+    }
+
+    // --- MediaPipe 處理 ---
+
+    function onResults(results) {
+        // 設定 Canvas 尺寸以符合視窗 (Responsive)
+        canvasElement.width = window.innerWidth;
+        canvasElement.height = window.innerHeight;
+
+        // 1. 清除 Canvas (確保透明，不繪製攝影機影像)
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+        
+        // **修改點**：不執行 drawImage，因此使用者看不到自己的影像
+        // 這樣底層的 #background-layer 樂團圖片就會完全顯現
+        
+        // 2. 初始化/更新按鍵位置
+        const keyWidth = canvasElement.width / numKeys;
+        const keyHeight = canvasElement.height * 0.25; // 按鍵佔畫面高度的 25%
+        const keyY = canvasElement.height * 0.4; // 按鍵垂直位置在畫面中間偏上
+
+        // 定義按鍵區域
+        for (let i = 0; i < numKeys; i++) {
+            keys[i] = {
+                x: i * keyWidth,
+                y: keyY,
+                w: keyWidth,
+                h: keyHeight,
+                color: keyColors[i],
+                note: notes[i],
+                active: keys[i] ? keys[i].active : false,
+                scale: keys[i] ? (keys[i].active ? 1.1 : keys[i].scale * 0.9 + 0.1) : 1 // 簡單的彈性動畫
+            };
+        }
+
+        // 3. 繪製按鍵
+        keys.forEach((key, index) => {
+            canvasCtx.beginPath();
+            
+            // 計算動畫後的尺寸
+            const centerX = key.x + key.w / 2;
+            const centerY = key.y + key.h / 2;
+            const animW = key.w * (key.active ? 1.05 : 0.95); // 稍微縮小留間隙
+            const animH = key.h * (key.active ? 1.1 : 1.0);
+            
+            canvasCtx.rect(centerX - animW/2, centerY - animH/2, animW, animH);
+            
+            // 樣式：增加一點透明度讓背景透出來一點
+            canvasCtx.fillStyle = key.active ? key.color : hexToRgba(key.color, 0.6);
+            canvasCtx.fill();
+            canvasCtx.strokeStyle = "white";
+            canvasCtx.lineWidth = 2;
+            canvasCtx.stroke();
+
+            // 文字標籤
+            canvasCtx.save();
+            canvasCtx.translate(centerX, centerY);
+            canvasCtx.scale(-1, 1); // 文字需要反轉回來
+            canvasCtx.fillStyle = "white";
+            canvasCtx.font = "bold 20px Arial";
+            canvasCtx.textAlign = "center";
+            canvasCtx.textBaseline = "middle";
+            canvasCtx.shadowColor = "black";
+            canvasCtx.shadowBlur = 4;
+            canvasCtx.fillText(key.note, 0, 0);
+            canvasCtx.restore();
+        });
+
+        // 4. 手指偵測與互動
+        if (results.multiHandLandmarks) {
+            for (const landmarks of results.multiHandLandmarks) {
+                // 取得食指指尖 (Index Finger Tip: 8)
+                const indexFinger = landmarks[8];
+                
+                // 座標轉換
+                const x = indexFinger.x * canvasElement.width;
+                const y = indexFinger.y * canvasElement.height;
+
+                // 繪製觸碰點 (食指指尖)
+                // **修改點**：因為沒有影像了，讓游標更明顯一點
+                canvasCtx.beginPath();
+                canvasCtx.arc(x, y, 20, 0, 2 * Math.PI); // 稍微加大
+                canvasCtx.fillStyle = "#FFFF00";
+                canvasCtx.shadowColor = "#FFFF00";
+                canvasCtx.shadowBlur = 20; // 加強光暈
+                canvasCtx.fill();
+                
+                // 畫一個核心，更有科技感
+                canvasCtx.beginPath();
+                canvasCtx.arc(x, y, 8, 0, 2 * Math.PI);
+                canvasCtx.fillStyle = "#FFFFFF";
+                canvasCtx.fill();
+                
+                canvasCtx.shadowBlur = 0; // 重置陰影
+
+                // 碰撞偵測
+                let hitKeyIndex = -1;
+                for (let i = 0; i < numKeys; i++) {
+                    const k = keys[i];
+                    // 簡單的矩形碰撞
+                    if (x >= k.x && x <= k.x + k.w && y >= k.y && y <= k.y + k.h) {
+                        hitKeyIndex = i;
+                        break;
+                    }
+                }
+
+                // 處理觸發邏輯
+                if (hitKeyIndex !== -1) {
+                    if (!keyActiveState[hitKeyIndex]) {
+                        // 新的觸碰
+                        triggerKey(hitKeyIndex);
+                        keyActiveState[hitKeyIndex] = true;
+                    }
+                }
+                
+                // 重置其他沒有被觸碰的按鍵狀態 (支援滑奏)
+                for (let i = 0; i < numKeys; i++) {
+                    if (i !== hitKeyIndex && keyActiveState[i]) {
+                        releaseKey(i);
+                        keyActiveState[i] = false;
+                    }
+                }
+            }
+        } else {
+            // 如果沒有偵測到手，重置所有按鍵
+             for (let i = 0; i < numKeys; i++) {
+                if (keyActiveState[i]) {
+                    releaseKey(i);
+                    keyActiveState[i] = false;
+                }
+            }
+        }
+        
+        canvasCtx.restore();
+    }
+
+    // 輔助函式：Hex 轉 RGBA
+    function hexToRgba(hex, alpha) {
+        const r = parseInt(hex.slice(1, 3), 16);
+        const g = parseInt(hex.slice(3, 5), 16);
+        const b = parseInt(hex.slice(5, 7), 16);
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    // --- 啟動流程 ---
+
+    async function init() {
+        // 設定 MediaPipe Hands
+        hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 2, // 支援雙手演奏
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        
+        hands.onResults(onResults);
+
+        // 設定 Camera
+        camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+        
+        statusText.textContent = "攝影機啟動中...";
+        await camera.start();
+        statusText.textContent = "系統就緒，請舉起手";
+    }
+
+    startBtn.addEventListener('click', async () => {
+        // UI 更新
+        startBtn.disabled = true;
+        btnLoader.classList.remove('hidden');
+        startBtn.querySelector('span:first-child').textContent = "啟動中...";
+
+        // 1. 啟動 AudioContext (必須在使用者互動下)
+        await Tone.start();
+        changeInstrument(0); // 載入預設樂器
+        audioContextStarted = true;
+        
+        console.log("Audio Context Started");
+
+        // 2. 初始化視覺與 AI
+        try {
+            await init();
+            // 成功後隱藏遮罩
+            startOverlay.style.opacity = '0';
+            setTimeout(() => {
+                startOverlay.style.display = 'none';
+            }, 500);
+            isPlaying = true;
+        } catch (err) {
+            console.error(err);
+            alert("無法啟動攝影機，請檢查權限設定。");
+            statusText.textContent = "錯誤：無法存取攝影機";
+            startBtn.disabled = false;
+            btnLoader.classList.add('hidden');
+            startBtn.querySelector('span:first-child').textContent = "重試";
+        }
+    });
+
+</script>
+</body>
+</html>
